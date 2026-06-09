@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View, Text, FlatList, TextInput, TouchableOpacity, RefreshControl,
-  ScrollView, StyleSheet, SafeAreaView
+  ScrollView, StyleSheet, SafeAreaView, ActivityIndicator,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { apiRequest } from '../../src/lib/api';
@@ -18,60 +18,80 @@ export default function ShopScreen() {
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
+  const [filtering, setFiltering] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const { theme } = useTheme();
   const router = useRouter();
   const addItem = useCartStore((s) => s.addItem);
   const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const fetchProducts = useCallback(async (searchTerm = '', category = 'all', isRefresh = false) => {
-    if (!isRefresh) setLoading(true);
+  // Fetch categories once from the full product list — never changes on filter
+  const fetchCategories = useCallback(async () => {
+    try {
+      const data = await apiRequest<PaginatedResponse<Product>>('/products?limit=100');
+      const cats = data.data.reduce<Category[]>((acc, p) => {
+        if (p.categories && !acc.find((c) => c.id === p.categories!.id)) {
+          acc.push(p.categories!);
+        }
+        return acc;
+      }, []);
+      setCategories(cats);
+    } catch {}
+  }, []);
+
+  // Fetch products — filtered by search/category, never touches categories
+  const fetchProducts = useCallback(async (
+    searchTerm = '',
+    category = 'all',
+    mode: 'initial' | 'filter' | 'refresh' = 'initial',
+  ) => {
+    if (mode === 'initial') setLoading(true);
+    if (mode === 'filter') setFiltering(true);
+
     try {
       const params = new URLSearchParams({ limit: '50' });
       if (searchTerm) params.set('search', searchTerm);
       if (category !== 'all') params.set('category', category);
       const data = await apiRequest<PaginatedResponse<Product>>(`/products?${params}`);
       setProducts(data.data);
-      // Extract unique categories from products
-      const cats = data.data.reduce<Category[]>((acc, p) => {
-        if (p.categories && !acc.find(c => c.id === p.categories!.id)) {
-          acc.push(p.categories!);
-        }
-        return acc;
-      }, []);
-      setCategories(cats);
     } catch {
       setProducts([]);
     } finally {
       setLoading(false);
+      setFiltering(false);
       setRefreshing(false);
     }
   }, []);
 
   useEffect(() => {
-    fetchProducts();
-  }, [fetchProducts]);
+    fetchCategories();
+    fetchProducts('', 'all', 'initial');
+  }, [fetchCategories, fetchProducts]);
 
   const handleSearch = (text: string) => {
     setSearch(text);
     if (searchTimer.current) clearTimeout(searchTimer.current);
     searchTimer.current = setTimeout(() => {
-      fetchProducts(text, selectedCategory);
+      fetchProducts(text, selectedCategory, 'filter');
     }, 400);
   };
 
   const handleCategorySelect = (slug: string) => {
     setSelectedCategory(slug);
-    fetchProducts(search, slug);
+    fetchProducts(search, slug, 'filter');
   };
 
   const handleRefresh = () => {
     setRefreshing(true);
-    fetchProducts(search, selectedCategory, true);
+    fetchProducts(search, selectedCategory, 'refresh');
   };
 
   const renderProduct = ({ item, index }: { item: Product; index: number }) => (
-    <View style={{ flex: 1, paddingLeft: index % 2 === 0 ? 0 : spacing.sm / 2, paddingRight: index % 2 === 0 ? spacing.sm / 2 : 0 }}>
+    <View style={{
+      flex: 1,
+      paddingLeft: index % 2 === 0 ? 0 : spacing.sm / 2,
+      paddingRight: index % 2 === 0 ? spacing.sm / 2 : 0,
+    }}>
       <ProductCard
         product={item}
         onPress={() => router.push(`/product/${item.id}`)}
@@ -100,29 +120,47 @@ export default function ShopScreen() {
         />
         {search.length > 0 && (
           <TouchableOpacity onPress={() => handleSearch('')}>
-            <Text style={{ color: theme.textMuted, fontSize: 16 }}>✕</Text>
+            <Text style={{ color: theme.textMuted, fontSize: 18 }}>✕</Text>
           </TouchableOpacity>
         )}
       </View>
 
-      {/* Category tabs */}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.categoriesContainer} contentContainerStyle={styles.categoriesContent}>
-        {[{ id: 'all', name: 'All', slug: 'all' }, ...categories].map((cat) => (
-          <TouchableOpacity
-            key={cat.id}
-            onPress={() => handleCategorySelect(cat.slug)}
-            style={[
-              styles.categoryTab,
-              { backgroundColor: selectedCategory === cat.slug ? colors.primary : theme.surface, borderColor: selectedCategory === cat.slug ? colors.primary : theme.border }
-            ]}
-            activeOpacity={0.8}
-          >
-            <Text style={[styles.categoryText, { color: selectedCategory === cat.slug ? '#fff' : theme.textSecondary }]}>
-              {cat.name}
-            </Text>
-          </TouchableOpacity>
-        ))}
-      </ScrollView>
+      {/* Category tabs — always visible, never affected by product filter */}
+      <View style={styles.categoriesWrapper}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.categoriesContent}
+        >
+          {[{ id: 'all', name: 'All', slug: 'all' }, ...categories].map((cat) => {
+            const active = selectedCategory === cat.slug;
+            return (
+              <TouchableOpacity
+                key={cat.id}
+                onPress={() => handleCategorySelect(cat.slug)}
+                style={[
+                  styles.categoryTab,
+                  {
+                    backgroundColor: active ? colors.primary : theme.surface,
+                    borderColor: active ? colors.primary : theme.border,
+                  },
+                ]}
+                activeOpacity={0.8}
+              >
+                <Text
+                  style={[
+                    styles.categoryText,
+                    { color: active ? '#fff' : theme.textSecondary },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {cat.name}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
+      </View>
 
       {/* Products grid */}
       {loading ? (
@@ -133,24 +171,40 @@ export default function ShopScreen() {
             </View>
           ))}
         </View>
-      ) : products.length === 0 ? (
-        <View style={styles.emptyState}>
-          <Text style={{ fontSize: 48 }}>🛍️</Text>
-          <Text style={[styles.emptyTitle, { color: theme.text }]}>No products found</Text>
-          <Text style={[styles.emptySubtitle, { color: theme.textSecondary }]}>
-            {search ? `No results for "${search}"` : 'No products available'}
-          </Text>
-        </View>
       ) : (
-        <FlatList
-          data={products}
-          keyExtractor={(item) => item.id}
-          numColumns={2}
-          renderItem={renderProduct}
-          contentContainerStyle={styles.productList}
-          showsVerticalScrollIndicator={false}
-          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={handleRefresh} tintColor={colors.primary} />}
-        />
+        <View style={{ flex: 1 }}>
+          {/* Subtle filtering spinner overlay — no layout jump */}
+          {filtering && (
+            <View style={styles.filteringOverlay}>
+              <ActivityIndicator size="small" color={colors.primary} />
+            </View>
+          )}
+          {products.length === 0 && !filtering ? (
+            <View style={styles.emptyState}>
+              <Text style={{ fontSize: 48 }}>🛍️</Text>
+              <Text style={[styles.emptyTitle, { color: theme.text }]}>No products found</Text>
+              <Text style={[styles.emptySubtitle, { color: theme.textSecondary }]}>
+                {search ? `No results for "${search}"` : 'No products in this category'}
+              </Text>
+            </View>
+          ) : (
+            <FlatList
+              data={products}
+              keyExtractor={(item) => item.id}
+              numColumns={2}
+              renderItem={renderProduct}
+              contentContainerStyle={styles.productList}
+              showsVerticalScrollIndicator={false}
+              refreshControl={
+                <RefreshControl
+                  refreshing={refreshing}
+                  onRefresh={handleRefresh}
+                  tintColor={colors.primary}
+                />
+              }
+            />
+          )}
+        </View>
       )}
     </SafeAreaView>
   );
@@ -158,26 +212,68 @@ export default function ShopScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  header: { paddingHorizontal: spacing.lg, paddingTop: spacing.md, paddingBottom: spacing.sm },
+  header: {
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.sm,
+  },
   headerTitle: { ...typography.h2 },
   headerSubtitle: { ...typography.bodySmall, marginTop: 2 },
   searchBar: {
-    flexDirection: 'row', alignItems: 'center',
-    marginHorizontal: spacing.lg, marginBottom: spacing.sm,
-    paddingHorizontal: spacing.md, paddingVertical: 10,
-    borderRadius: radius.md, borderWidth: 1.5,
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginHorizontal: spacing.lg,
+    marginBottom: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: 10,
+    borderRadius: radius.md,
+    borderWidth: 1.5,
   },
   searchInput: { flex: 1, ...typography.body, padding: 0 },
-  categoriesContainer: { marginBottom: spacing.sm },
-  categoriesContent: { paddingHorizontal: spacing.lg, gap: 8 },
-  categoryTab: {
-    paddingHorizontal: 16, paddingVertical: 7,
-    borderRadius: radius.full, borderWidth: 1.5,
+  // Fixed-height wrapper prevents the horizontal ScrollView from collapsing
+  categoriesWrapper: {
+    height: 44,
+    marginBottom: spacing.sm,
   },
-  categoryText: { ...typography.bodySmall, fontWeight: '600' },
-  grid: { flexDirection: 'row', flexWrap: 'wrap', paddingHorizontal: spacing.md, paddingTop: spacing.sm },
-  productList: { paddingHorizontal: spacing.md, paddingTop: spacing.sm, paddingBottom: spacing.xl },
-  emptyState: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 8 },
+  categoriesContent: {
+    paddingHorizontal: spacing.lg,
+    alignItems: 'center',
+    gap: 8,
+  },
+  categoryTab: {
+    paddingHorizontal: 16,
+    paddingVertical: 7,
+    borderRadius: radius.full,
+    borderWidth: 1.5,
+    flexShrink: 0,
+  },
+  categoryText: {
+    ...typography.bodySmall,
+    fontWeight: '600',
+  },
+  grid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.sm,
+  },
+  productList: {
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.xl,
+  },
+  filteringOverlay: {
+    position: 'absolute',
+    top: 8,
+    right: spacing.lg,
+    zIndex: 10,
+  },
+  emptyState: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+  },
   emptyTitle: { ...typography.h3 },
-  emptySubtitle: { ...typography.body },
+  emptySubtitle: { ...typography.body, textAlign: 'center' },
 });
